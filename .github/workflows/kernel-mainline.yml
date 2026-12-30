@@ -1,0 +1,158 @@
+name: Build & Release UFI Kernel (Mainline)
+
+on:
+  schedule:
+    - cron: '0 3 * * *'
+  push:
+    branches: ['main']
+    paths:
+      - 'patches/**'
+      - 'dts/**'
+      - 'configs/**'
+      - 'scripts/**'
+      - '.github/workflows/kernel-mainline.yml'
+  pull_request:
+    branches: ['main']
+    paths:
+      - 'patches/**'
+      - 'dts/**'
+      - 'configs/**'
+      - 'scripts/**'
+      - '.github/workflows/kernel-mainline.yml'
+  workflow_dispatch:
+    inputs:
+      force_build:
+        description: 'Rebuild even when the current release already exists'
+        type: boolean
+        default: false
+      target_tag:
+        description: 'Upstream final release tag (e.g. v7.4 or v7.4.1; empty selects latest final release, excluding -rc)'
+        type: string
+        default: ''
+
+concurrency:
+  group: ufi-kernel-mainline
+  cancel-in-progress: false
+
+jobs:
+  build-mainline:
+    name: Build and Release UFI Kernel Mainline
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+
+    steps:
+      - name: Checkout overlay repository
+        uses: actions/checkout@v4
+
+      - name: Resolve latest final mainline release
+        id: resolve
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          REQUESTED_TAG: ${{ inputs.target_tag }}
+          FORCE_BUILD: ${{ inputs.force_build }}
+          EVENT_NAME: ${{ github.event_name }}
+        run: |
+          set -euo pipefail
+          eval "$(bash scripts/fetch-kernel.sh resolve mainline "$REQUESTED_TAG")"
+          echo "Resolved Mainline target: $target_tag (version $ver_name)"
+          {
+            echo "target_tag=$target_tag"
+            echo "upstream_version=$upstream_version"
+            echo "ver_name=$ver_name"
+            echo "tarball_url=$tarball_url"
+          } >> "$GITHUB_OUTPUT"
+
+          SHOULD_BUILD=false
+          if [ "$EVENT_NAME" = push ] || [ "$EVENT_NAME" = pull_request ] ||
+             [ "$FORCE_BUILD" = true ] ||
+             ! gh release view "ufi-$target_tag" >/dev/null 2>&1; then
+            SHOULD_BUILD=true
+          fi
+          echo "should_build=$SHOULD_BUILD" >> "$GITHUB_OUTPUT"
+
+      - name: Install build dependencies
+        if: steps.resolve.outputs.should_build == 'true'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            gcc-aarch64-linux-gnu binutils-aarch64-linux-gnu \
+            bison flex libssl-dev bc kmod libelf-dev rsync \
+            device-tree-compiler patch xz-utils curl python3
+
+      - name: Download upstream mainline kernel source
+        if: steps.resolve.outputs.should_build == 'true'
+        env:
+          TARGET_TAG: ${{ steps.resolve.outputs.target_tag }}
+          TARBALL_URL: ${{ steps.resolve.outputs.tarball_url }}
+        run: |
+          bash scripts/fetch-kernel.sh download "$TARGET_TAG" "$TARBALL_URL" /tmp/linux-src
+
+      - name: Build Kernel and Package DEBs
+        if: steps.resolve.outputs.should_build == 'true'
+        env:
+          EXPECTED_VERSION: ${{ steps.resolve.outputs.ver_name }}
+        run: |
+          set -euo pipefail
+          ACTUAL_VERSION="$(make -s -C /tmp/linux-src ARCH=arm64 kernelversion)"
+          if [ "$ACTUAL_VERSION" != "$EXPECTED_VERSION" ]; then
+            echo "::error::Source is $ACTUAL_VERSION, but requested $EXPECTED_VERSION. Refusing a mislabeled release."
+            exit 1
+          fi
+          SRC=/tmp/linux-src LOCALVER=-ufi-mainline bash scripts/build-deb.sh
+
+      - name: Upload Debian Packages Artifact
+        if: steps.resolve.outputs.should_build == 'true'
+        uses: actions/upload-artifact@v4
+        with:
+          name: ufi-kernel-mainline-${{ steps.resolve.outputs.ver_name }}-debs
+          if-no-files-found: error
+          path: |
+            dist/*.deb
+            dist/SHA256SUMS
+
+      - name: Publish GitHub Release
+        if: steps.resolve.outputs.should_build == 'true' && github.event_name != 'pull_request'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TARGET_TAG: ${{ steps.resolve.outputs.target_tag }}
+          VER_NAME: ${{ steps.resolve.outputs.ver_name }}
+        run: |
+          set -euo pipefail
+          RELEASE_TAG="ufi-$TARGET_TAG"
+          RELEASE_TITLE="UFI001C Kernel $VER_NAME Mainline ($RELEASE_TAG)"
+          cat > release_notes.md <<EOF
+          ## UFI001C Linux Kernel $VER_NAME (Mainline)
+
+          Based on upstream **$TARGET_TAG** (latest final release track, localversion \`-ufi-mainline\`).
+
+          Includes UFI001C Wi-Fi-only device trees (modem & Venus disabled, ramoops enabled), WCN3620 RX/survey validation guard, and portable headless router tuning (built-in BBR/FQ, dual-stack policy routing, WireGuard, CAKE/IFB SQM, nftables flow offload, CFS bandwidth / cgroup v2 \`cpu.max\`, and USB NCM).
+
+          These are build capabilities; device setup and runtime validation are separate.
+
+          ### Installation (Debian on UFI001C)
+          \`\`\`bash
+          sudo dpkg -i --force-overwrite linux-image-*.deb linux-modules-*.deb ufi001c-dtb-*.deb
+          sudo sync-lkboot
+          sudo reboot
+          \`\`\`
+
+          ### Packages
+          EOF
+          for file in dist/*.deb; do
+            printf -- '- `%s`\n' "${file#dist/}" >> release_notes.md
+          done
+          printf '\n### SHA256\n```text\n' >> release_notes.md
+          cat dist/SHA256SUMS >> release_notes.md
+          printf '```\n' >> release_notes.md
+
+          if gh release view "$RELEASE_TAG" >/dev/null 2>&1; then
+            gh release upload "$RELEASE_TAG" dist/*.deb dist/SHA256SUMS --clobber
+            gh release edit "$RELEASE_TAG" --title "$RELEASE_TITLE" --notes-file release_notes.md --latest
+          else
+            gh release create "$RELEASE_TAG" dist/*.deb dist/SHA256SUMS \
+              --target "$GITHUB_SHA" \
+              --title "$RELEASE_TITLE" \
+              --notes-file release_notes.md \
+              --latest
+          fi

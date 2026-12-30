@@ -1,0 +1,8 @@
+# Build and packaging outputs
+/build-tmp/
+/modules-tmp/
+/dist/
+/linux-src/
+*.deb
+SHA256SUMS
+release_notes.md
