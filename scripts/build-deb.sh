@@ -224,6 +224,9 @@ cfg --enable CONFIG_QCOM_WDT
 cfg --enable CONFIG_PM8916_WATCHDOG
 cfg --enable CONFIG_PERF_EVENTS
 cfg --enable CONFIG_PSI
+cfg --enable CONFIG_CGROUP_SCHED
+cfg --enable CONFIG_FAIR_GROUP_SCHED
+cfg --enable CONFIG_CFS_BANDWIDTH
 cfg --set-val CONFIG_PANIC_TIMEOUT 5
 
 # Lightweight hardening (Cortex-A53 lacks ARMv8 Crypto Extensions; keep NEON/QCE)
@@ -268,6 +271,16 @@ cfg --enable CONFIG_DEFAULT_BBR
 cfg --set-str CONFIG_DEFAULT_TCP_CONG "bbr"
 
 make -C "$SRC" O="$BUILD_DIR" ARCH=arm64 CROSS_COMPILE=aarch64-linux-gnu- olddefconfig
+
+for sym in \
+  CONFIG_CGROUP_SCHED \
+  CONFIG_FAIR_GROUP_SCHED \
+  CONFIG_CFS_BANDWIDTH \
+  CONFIG_IP_MULTIPLE_TABLES \
+  CONFIG_IPV6_MULTIPLE_TABLES \
+  CONFIG_FIB_RULES; do
+  grep -q "^${sym}=y$" "$BUILD_DIR/.config" || die "required config missing after olddefconfig: $sym"
+done
 
 ACTUAL_KVER="$(make -s -C "$SRC" O="$BUILD_DIR" ARCH=arm64 CROSS_COMPILE=aarch64-linux-gnu- kernelrelease)"
 [ "$ACTUAL_KVER" = "$KVER" ] || die "unexpected kernelrelease: $ACTUAL_KVER (expected: $KVER)"
